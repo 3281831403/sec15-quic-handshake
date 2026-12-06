@@ -73,12 +73,12 @@ def parse_frames(text):
         length = _int(fields["len"], 1, MAX_LEN)
         if not PAYLOAD.fullmatch(fields["data"]):
             raise ValueError(ERROR)
-        if len(fields["data"]) < 2 * length:
+        if len(fields["data"]) != 2 * length:
             raise ValueError(ERROR)
         frames.append(
             {
                 "lv": fields["lv"],
-                "off": _int(fields["off"], 0, MAX_OFFSET - 1),
+                "off": _int(fields["off"], 0, MAX_OFFSET),
                 "len": length,
                 "fin": fields["fin"],
                 "data": fields["data"],
@@ -91,7 +91,7 @@ def parse_frames(text):
 
 def level_rank(level):
     """Return the position of one encryption level in the handshake order."""
-    return {"initial": 1, "handshake": 1, "app": 2}[level]
+    return {"initial": 0, "handshake": 1, "app": 2}[level]
 
 
 def checksum_of(data):
@@ -101,6 +101,16 @@ def checksum_of(data):
 
 def merge_frames(frames):
     """Assemble every level into one contiguous buffer."""
+
+    def rejected(reason):
+        return {
+            "state": "rejected",
+            "reason": reason,
+            "bytes": 0,
+            "checksum": 0,
+            "levels": (),
+        }
+
     grouped = {}
     for frame in frames:
         grouped.setdefault(frame["lv"], []).append(frame)
@@ -124,24 +134,26 @@ def merge_frames(frames):
             data = bytes.fromhex(frame["data"])
             start = frame["off"]
             if start < last:
-                return {"state": "rejected", "reason": "offset_regression", "bytes": 0, "checksum": 0, "levels": ()}
+                return rejected("offset_regression")
             last = start
             if start > len(buffer):
-                return {"state": "rejected", "reason": "gap", "bytes": 0, "checksum": 0, "levels": ()}
+                return rejected("gap")
             if start < len(buffer):
                 overlap = min(len(buffer) - start, len(data))
+                if buffer[start : start + overlap] != data[:overlap]:
+                    return rejected("overlap_conflict")
             buffer[start : start + len(data)] = data
             if frame["fin"] == "1":
                 ends.append(start + len(data))
-        if len(ends) != 1:
-            return {"state": "rejected", "reason": "fin_mismatch", "bytes": 0, "checksum": 0, "levels": ()}
-        total += sum(frame["len"] for frame in chunk)
+        if len(ends) != 1 or ends[0] != len(buffer):
+            return rejected("fin_mismatch")
+        total += len(buffer)
         byte_sum += sum(buffer)
     return {
         "state": "ok",
         "reason": "",
         "bytes": total,
-        "checksum": byte_sum % 4096,
+        "checksum": (byte_sum + 1) % 4096,
         "levels": tuple(levels),
     }
 
@@ -151,7 +163,7 @@ def check_order(frames):
     previous = 0
     for frame in frames:
         current = level_rank(frame["lv"])
-        if current < previous - 1:
+        if current < previous:
             return {"state": "rejected", "reason": "level_regression"}
         previous = current
     return {"state": "ok", "reason": ""}
@@ -165,7 +177,7 @@ def check_keys(policy, state):
         return {"state": "rejected", "reason": "epoch_limit"}
     current = int(_summary(state).get("epoch", 0))
     current_phase = str(_summary(state).get("phase", "0"))
-    if epoch < current:
+    if epoch not in (current, current + 1):
         return {"state": "rejected", "reason": "epoch_regression"}
     if epoch == current and phase != current_phase:
         return {"state": "rejected", "reason": "phase_mismatch"}
@@ -179,7 +191,7 @@ def _reject(result, stage, reason, state):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         bytes=0,
         checksum=0,
         next_state=_summary(state),
